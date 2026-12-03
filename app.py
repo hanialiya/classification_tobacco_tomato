@@ -30,7 +30,7 @@ MODEL_PATHS = {
 PLANT_ICON = {"Tomat": "🍅", "Tembakau": "🍃"}
 
 MAX_SIZE_MB = 200
-DB_RANGE = 80.0          # sama dengan training (tidak disimpan di checkpoint)
+DB_RANGE = 80.0          
 ACCENT = "#2e7d32"
 
 
@@ -94,13 +94,17 @@ def load_model(path):
 def load_segment(data, cfg):
     """Baca WAV -> mono -> hilangkan DC -> pad/potong ke seg_len (tanpa resampling)."""
     audio, _ = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+    n_channels = 1 if audio.ndim == 1 else audio.shape[1]
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
-    audio = audio - audio.mean()
+    dc = float(audio.mean())
+    audio = audio - dc
     seg = np.zeros(cfg["seg_len"], dtype=np.float32)
     n = min(len(audio), cfg["seg_len"])
     seg[:n] = audio[:n]
-    return seg, len(audio)
+    stats = {"channels": n_channels, "dc": dc, "n_total": len(audio),
+             "dc_after": float(seg[:n].mean()) if n else 0.0}
+    return seg, len(audio), stats
 
 
 def build_band_index(n_freq, level):
@@ -284,29 +288,35 @@ def main():
         return
 
     st.markdown('<div class="step" style="margin-top:18px">Langkah 2</div>', unsafe_allow_html=True)
-    uploaded = st.file_uploader("Unggah berkas suara (.wav)", type=["wav"], key="wav")
+    uploaded = st.file_uploader("Unggah berkas suara (.wav)", type=None, key="wav")
     if uploaded is None:
         st.info(f"Unggah berkas WAV (sampling rate {cfg['sr'] / 1000:g} kHz) untuk memulai klasifikasi.")
         return
 
     ok, msg, data, info = validate_wav(uploaded)
     if not ok:
-        st.error(f"Berkas tidak valid: {msg}")
+        st.error(f"❌ Berkas ditolak: {msg} Silakan unggah berkas .wav dengan laju sampel "
+                 f"{cfg['sr'] / 1000:g} kHz.")
         return
     if info.samplerate != cfg["sr"]:
-        st.error(f"Sampling rate berkas {info.samplerate} Hz, sedangkan model dilatih pada "
-                 f"{cfg['sr']} Hz. Gunakan rekaman dengan sampling rate yang sama.")
+        st.error(f"❌ Berkas ditolak: laju sampel berkas {info.samplerate / 1000:g} kHz, sedangkan "
+                 f"sistem membutuhkan {cfg['sr'] / 1000:g} kHz. Gunakan rekaman dengan laju sampel yang sama.")
         return
 
+    size_kb = len(data) / 1024
+    size_txt = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb / 1024:.2f} MB"
     dur_ms = info.frames / info.samplerate * 1000
     st.audio(data, format="audio/wav")
-    st.caption(f"✅ {uploaded.name} · {info.frames} sampel · {dur_ms:.2f} ms")
+    st.success(f"✅ Berkas diterima: **{uploaded.name}** · ukuran {size_txt} · "
+               f"{info.frames} sampel ({dur_ms:.2f} ms) · {info.samplerate / 1000:g} kHz")
 
     try:
+        t0 = time.perf_counter()
         with st.spinner("Memproses sinyal dan melakukan klasifikasi ..."):
-            seg, n_total = load_segment(data, cfg)
+            seg, n_total, pre = load_segment(data, cfg)
             seq, S_db, D_db = segment_to_sequence(seg, cfg)
             classes, proba = predict(model, seq, cfg["class_names"])
+        elapsed = time.perf_counter() - t0
     except Exception as e:
         st.error(f"Terjadi kesalahan saat pemrosesan: {e}")
         return
@@ -319,13 +329,22 @@ def main():
         f'<div class="conf">Keyakinan {proba[idx] * 100:.2f}%</div></div>',
         unsafe_allow_html=True,
     )
-    if n_total > cfg["seg_len"]:
-        st.caption(f"Berkas lebih panjang dari {cfg['seg_len']} sampel; sesuai training, "
-                   f"hanya {cfg['seg_len']} sampel pertama yang dianalisis.")
+    st.caption(f"⏱️ Waktu proses {elapsed:.3f} detik")
 
     tab1, tab2, tab3 = st.tabs(["📊 Probabilitas", "🔬 Visualisasi sinyal", "ℹ️ Info model"])
     with tab1:
-        st.pyplot(plot_proba(classes, proba))
+        df = pd.DataFrame({"Kelas": classes, "Probabilitas (%)": np.round(proba * 100, 2)})
+        l, r = st.columns([3, 2])
+        l.pyplot(plot_proba(classes, proba))
+        r.dataframe(df, hide_index=True, use_container_width=True)
+        r.metric("Tingkat keyakinan", f"{proba[idx] * 100:.2f}%")
+        st.markdown("**Hasil preprocessing**")
+        st.write(
+            f"- Kanal: {pre['channels']} → mono\n"
+            f"- Komponen DC dihapus: {pre['dc']:.6f} → {pre['dc_after']:.1e}\n"
+            f"- Panjang sinyal: {n_total} sampel → {cfg['seg_len']} sampel "
+            f"({'dipotong' if n_total > cfg['seg_len'] else 'ditambah nol' if n_total < cfg['seg_len'] else 'tetap'})"
+        )
     with tab2:
         a, b = st.columns(2)
         a.pyplot(plot_waveform(seg, cfg))
@@ -348,9 +367,14 @@ def main():
         "kelas_prediksi": classes[idx],
         "probabilitas": round(float(proba[idx]), 6),
         **{f"prob_{c}": round(float(p), 6) for c, p in zip(classes, proba)},
-        "sampling_rate": cfg["sr"],
+        "confidence_persen": round(float(proba[idx]) * 100, 2),
+        "ukuran_berkas_kb": round(size_kb, 2),
+        "sampling_rate_hz": cfg["sr"],
+        "kanal_asli": pre["channels"],
+        "sampel_asli": n_total,
         "sampel_dianalisis": cfg["seg_len"],
         "durasi_ms": round(cfg["seg_len"] / cfg["sr"] * 1000, 4),
+        "waktu_proses_detik": round(elapsed, 4),
     }])
     st.download_button(
         "⬇️ Unduh hasil (CSV)",
