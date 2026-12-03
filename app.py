@@ -13,15 +13,20 @@ import pywt
 import soundfile as sf
 import streamlit as st
 import torch
+from pathlib import Path
 from PIL import Image
 
 # ----------------------------------------------------------------------------
 # KONFIGURASI (tetap, sesuai saat model dilatih)
 # ----------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+
 MODEL_PATHS = {
-    "Tomat": "/content/drive/MyDrive/skripsi/(b)tomato/resnet50_plant_model2.pth",
-    "Tembakau": "/content/drive/MyDrive/skripsi/(b)tobacco/resnet50_plant_model_tobacco.pth",
+    "Tomat": BASE_DIR / "resnet50_plant_model2.pth",
+    "Tembakau": BASE_DIR / "resnet50_plant_model_tobacco.pth",
 }
+
+MAX_SIZE_MB = 200
 
 # Isi sesuai urutan kelas saat training. Jika kosong -> "Kelas 0", "Kelas 1", ...
 CLASS_NAMES = {
