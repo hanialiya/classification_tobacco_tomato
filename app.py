@@ -1,6 +1,7 @@
 import io
 import math
 import os
+import time
 from datetime import datetime
 
 import matplotlib
@@ -15,7 +16,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.models import resnet50
-from pathlib import Path
 
 # ----------------------------------------------------------------------------
 # KONFIGURASI (tetap, sesuai saat model dilatih)
