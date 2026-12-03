@@ -1,10 +1,8 @@
 streamlit
-librosa
-matplotlib
 numpy
 pandas
+matplotlib
 PyWavelets
-soundfile
-Pillow
+SoundFile
 torch
 torchvision
