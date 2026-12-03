@@ -1,5 +1,10 @@
 streamlit
-pandas
-scikit-learn
-joblib
+librosa
+matplotlib
 numpy
+pandas
+PyWavelets
+soundfile
+Pillow
+torch
+torchvision
