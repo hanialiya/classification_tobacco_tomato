@@ -1,9 +1,8 @@
 import io
+import math
 import os
 from datetime import datetime
 
-import librosa
-import librosa.display
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -13,8 +12,10 @@ import pywt
 import soundfile as sf
 import streamlit as st
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models import resnet50
 from pathlib import Path
-from PIL import Image
 
 # ----------------------------------------------------------------------------
 # KONFIGURASI (tetap, sesuai saat model dilatih)
@@ -26,23 +27,11 @@ MODEL_PATHS = {
     "Tembakau": BASE_DIR / "resnet50_plant_model_tobacco.pth",
 }
 
-MAX_SIZE_MB = 200
-
-# Isi sesuai urutan kelas saat training. Jika kosong -> "Kelas 0", "Kelas 1", ...
-CLASS_NAMES = {
-    "Tomat": [],        # contoh: ["Kering", "Normal", "Terpotong"]
-    "Tembakau": [],     # contoh: ["Kering", "Normal", "Terpotong"]
-}
-
 PLANT_ICON = {"Tomat": "🍅", "Tembakau": "🍃"}
 
 MAX_SIZE_MB = 200
-IMG_SIZE = 224
-WAVELET = "db4"
-DWT_LEVEL = 5
-TARGET_SR = 22050
-N_FFT = 1024
-HOP = 512
+DB_RANGE = 80.0          # sama dengan training (tidak disimpan di checkpoint)
+ACCENT = "#2e7d32"
 
 
 # ----------------------------------------------------------------------------
@@ -50,120 +39,140 @@ HOP = 512
 # ----------------------------------------------------------------------------
 def validate_wav(uploaded):
     if uploaded is None:
-        return False, "Belum ada berkas yang diunggah.", None
+        return False, "Belum ada berkas yang diunggah.", None, None
     if not uploaded.name.lower().endswith(".wav"):
-        return False, "Format berkas harus .wav.", None
+        return False, "Format berkas harus .wav.", None, None
 
     data = uploaded.getvalue()
     if len(data) == 0:
-        return False, "Berkas kosong.", None
+        return False, "Berkas kosong.", None, None
     if len(data) > MAX_SIZE_MB * 1024 * 1024:
-        return False, f"Ukuran berkas melebihi {MAX_SIZE_MB} MB.", None
+        return False, f"Ukuran berkas melebihi {MAX_SIZE_MB} MB.", None, None
     if not (data[:4] == b"RIFF" and data[8:12] == b"WAVE"):
-        return False, "Header berkas bukan WAV yang valid (RIFF/WAVE).", None
+        return False, "Header berkas bukan WAV yang valid (RIFF/WAVE).", None, None
 
     try:
         info = sf.info(io.BytesIO(data))
     except Exception as e:
-        return False, f"Berkas WAV tidak dapat dibaca / korup ({e}).", None
+        return False, f"Berkas WAV tidak dapat dibaca / korup ({e}).", None, None
 
     if info.samplerate <= 0 or info.frames <= 0:
-        return False, "Berkas WAV tidak memiliki durasi atau sampling rate yang valid.", None
+        return False, "Berkas WAV tidak memiliki durasi atau sampling rate yang valid.", None, None
 
-    duration = info.frames / float(info.samplerate)
-    return True, f"Durasi audio {duration:.2f} detik", data
-
-
-# ----------------------------------------------------------------------------
-# 2. PREPROCESSING SINYAL
-# ----------------------------------------------------------------------------
-def preprocess_signal(data, target_sr=TARGET_SR):
-    y, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
-    if y.ndim > 1:
-        y = y.mean(axis=1)
-    if sr != target_sr:
-        y = librosa.resample(y, orig_sr=sr, target_sr=target_sr)
-    if len(y) == 0:
-        raise ValueError("Audio tidak memiliki sampel.")
-    y = y - np.mean(y)
-    if np.max(np.abs(y)) < 1e-6:
-        raise ValueError("Sinyal hampir senyap (amplitudo ~ 0).")
-    y = y / np.max(np.abs(y))
-    return y.astype("float32"), target_sr
+    return True, "", data, info
 
 
 # ----------------------------------------------------------------------------
-# 3. EKSTRAKSI FITUR: STFT dan DWT -> 2 channel
+# 2. MODEL (identik dengan kelas saat training)
 # ----------------------------------------------------------------------------
-def _resize2d(a, size=IMG_SIZE):
-    im = Image.fromarray(a.astype("float32"), mode="F")
-    return np.asarray(im.resize((size, size), Image.BILINEAR), dtype="float32")
+class STFTResNet50(nn.Module):
+    def __init__(self, num_classes, pretrained=False, dropout=0.5, in_ch=2):
+        super().__init__()
+        self.backbone = resnet50(weights=None)
+        self.backbone.conv1 = nn.Conv2d(in_ch, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        in_f = self.backbone.fc.in_features
+        self.backbone.fc = nn.Sequential(nn.Dropout(dropout), nn.Linear(in_f, num_classes))
 
-
-def _minmax(a):
-    return (a - a.min()) / (a.max() - a.min() + 1e-9)
-
-
-def _zscore(a):
-    return (a - a.mean()) / (a.std() + 1e-9)
-
-
-def compute_stft(y, n_fft=N_FFT, hop=HOP):
-    S = librosa.stft(y, n_fft=n_fft, hop_length=hop, window="hann")
-    return librosa.amplitude_to_db(np.abs(S), ref=np.max)
-
-
-def _fit_length(a, n):
-    if len(a) >= n:
-        return np.array([c.mean() for c in np.array_split(a, n)], dtype="float32")
-    return np.interp(np.linspace(0, len(a) - 1, n), np.arange(len(a)), a).astype("float32")
-
-
-def compute_dwt(y, wavelet=WAVELET, level=DWT_LEVEL):
-    max_level = pywt.dwt_max_level(len(y), pywt.Wavelet(wavelet).dec_len)
-    used = max(1, min(level, max_level))
-    coeffs = pywt.wavedec(y, wavelet=wavelet, level=used)
-    mat = np.stack([_fit_length(np.abs(c), IMG_SIZE) for c in coeffs], axis=0)
-    return mat, used
-
-
-def build_input_tensor(S_db, dwt_mat):
-    ch_stft = _zscore(_resize2d(_minmax(np.flipud(S_db))))
-    ch_dwt = _zscore(_resize2d(_minmax(dwt_mat)))
-    x = np.stack([ch_stft, ch_dwt], axis=0).astype("float32")
-    return x, ch_stft, ch_dwt
-
-
-# ----------------------------------------------------------------------------
-# 4. MODEL RESNET-50 (.pth)
-# ----------------------------------------------------------------------------
-def _build_from_state_dict(sd):
-    import torchvision
-    if "state_dict" in sd:
-        sd = sd["state_dict"]
-    in_ch = sd["conv1.weight"].shape[1] if "conv1.weight" in sd else 2
-    n_cls = sd["fc.weight"].shape[0] if "fc.weight" in sd else 2
-    net = torchvision.models.resnet50(weights=None)
-    net.conv1 = torch.nn.Conv2d(in_ch, 64, kernel_size=7, stride=2, padding=3, bias=False)
-    net.fc = torch.nn.Linear(2048, n_cls)
-    net.load_state_dict(sd)
-    return net
+    def forward(self, x):                # x: (B, 2, T, F)
+        x = x.transpose(2, 3)            # (B, 2, F, T)
+        return self.backbone(x)
 
 
 @st.cache_resource(show_spinner="Memuat model ...")
 def load_model(path):
-    obj = torch.load(path, map_location=torch.device("cpu"), weights_only=False)
-    if isinstance(obj, dict):
-        obj = _build_from_state_dict(obj)
-    obj.eval()
-    return obj
-
-
-def predict(model, x, class_names):
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    meta = {k: v for k, v in ckpt.items() if k != "model_state_dict"}
+    model = STFTResNet50(int(ckpt["num_classes"]), dropout=float(ckpt.get("dropout", 0.5)))
+    model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
-    t = torch.from_numpy(x).unsqueeze(0)
+    return model, meta
+
+
+# ----------------------------------------------------------------------------
+# 3. PREPROCESSING + FITUR (salinan dari kode training)
+# ----------------------------------------------------------------------------
+def load_segment(data, cfg):
+    """Baca WAV -> mono -> hilangkan DC -> pad/potong ke seg_len (tanpa resampling)."""
+    audio, _ = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    audio = audio - audio.mean()
+    seg = np.zeros(cfg["seg_len"], dtype=np.float32)
+    n = min(len(audio), cfg["seg_len"])
+    seg[:n] = audio[:n]
+    return seg, len(audio)
+
+
+def build_band_index(n_freq, level):
+    idx = np.zeros(n_freq, dtype=int)
+    for r, f in enumerate(np.linspace(0, 1, n_freq)):
+        if f <= 0:
+            idx[r] = 0
+            continue
+        j = int(np.floor(-np.log2(f))) + 1
+        idx[r] = 0 if j > level else level - j + 1
+    return torch.from_numpy(idx)
+
+
+def stft_db(seg, cfg):
+    x = torch.from_numpy(seg.astype(np.float32))
+    win = torch.hann_window(cfg["nperseg"])
+    Z = torch.stft(x, n_fft=cfg["nperseg"], hop_length=cfg["hop"], win_length=cfg["nperseg"],
+                   window=win, return_complex=True)
+    return 20 * torch.log10(Z.abs() + 1e-8)
+
+
+def dwt_db(seg, cfg):
+    coeffs = pywt.wavedec(seg, cfg["wavelet"], level=cfg["level"], mode="periodization")
+    rows = []
+    for c in coeffs:
+        x = torch.from_numpy(np.abs(c).astype(np.float32))[None, None, :]
+        rows.append(F.adaptive_avg_pool1d(x, cfg["n_time"])[0, 0])
+    bands = torch.stack(rows)
+    band_idx = build_band_index(cfg["n_freq"], cfg["level"])
+    return 20 * torch.log10(bands[band_idx] + 1e-8)
+
+
+def _norm(db, lo, hi, mode):
+    if mode == "absolute":
+        db = torch.clamp(db, lo, hi)
+        db = (db - lo) / (hi - lo)
+    else:
+        mx = db.max()
+        db = torch.clamp(db, min=mx - DB_RANGE, max=mx)
+        db = (db - db.min()) / (db.max() - db.min() + 1e-8)
+    return (db - 0.5) / 0.25
+
+
+def segment_to_sequence(seg, cfg):
+    s_raw, d_raw = stft_db(seg, cfg), dwt_db(seg, cfg)
+    s = _norm(s_raw, cfg["db_min"], cfg["db_max"], cfg["norm_mode"])
+    d = _norm(d_raw, cfg["dwt_db_min"], cfg["dwt_db_max"], cfg["norm_mode"])
+    seq = torch.stack([s.T, d.T]).contiguous()          # (2, T, F)
+    return seq, s_raw.numpy(), d_raw.numpy()
+
+
+def get_cfg(meta):
+    c = {
+        "sr": int(meta["sample_rate"]),
+        "seg_len": int(meta["seg_len"]),
+        "nperseg": int(meta["nperseg"]),
+        "hop": int(meta["hop"]),
+        "wavelet": str(meta["dwt_wavelet"]),
+        "level": int(meta["dwt_level"]),
+        "norm_mode": str(meta.get("norm_mode", "per_sample")),
+        "db_min": float(meta.get("db_min", -100.0)), "db_max": float(meta.get("db_max", 40.0)),
+        "dwt_db_min": float(meta.get("dwt_db_min", -100.0)), "dwt_db_max": float(meta.get("dwt_db_max", 20.0)),
+        "class_names": list(meta.get("class_names", [])),
+    }
+    c["n_freq"] = c["nperseg"] // 2 + 1
+    c["n_time"] = c["seg_len"] // c["hop"] + 1
+    return c
+
+
+def predict(model, seq, class_names):
     with torch.no_grad():
-        proba = torch.softmax(model(t), dim=1).numpy()[0]
+        proba = F.softmax(model(seq.unsqueeze(0)), dim=1).numpy()[0]
     if not class_names or len(class_names) != len(proba):
         class_names = [f"Kelas {i}" for i in range(len(proba))]
     return class_names, proba
@@ -172,39 +181,28 @@ def predict(model, x, class_names):
 # ----------------------------------------------------------------------------
 # VISUALISASI
 # ----------------------------------------------------------------------------
-ACCENT = "#2e7d32"
-
-
-def plot_waveform(y, sr):
-    fig, ax = plt.subplots(figsize=(7, 2.6))
-    ax.plot(np.arange(len(y)) / sr, y, lw=0.6, color=ACCENT)
-    ax.set_xlabel("Waktu (s)")
+def plot_waveform(seg, cfg):
+    fig, ax = plt.subplots(figsize=(7, 2.8))
+    t = np.arange(len(seg)) / cfg["sr"] * 1000
+    ax.plot(t, seg, lw=0.8, color=ACCENT)
+    ax.set_xlabel("Waktu (ms)")
     ax.set_ylabel("Amplitudo")
     ax.set_title("Waveform")
     ax.margins(x=0)
+    ax.grid(alpha=0.3)
     fig.tight_layout()
     return fig
 
 
-def plot_spectrogram(S_db, sr):
+def _plot_map(mat, cfg, title, ylabel):
     fig, ax = plt.subplots(figsize=(7, 3.2))
-    img = librosa.display.specshow(S_db, sr=sr, hop_length=HOP, x_axis="time",
-                                   y_axis="hz", cmap="viridis", ax=ax)
-    fig.colorbar(img, ax=ax, format="%+2.0f dB")
-    ax.set_title("Spektrogram STFT")
-    fig.tight_layout()
-    return fig
-
-
-def plot_dwt(dwt_mat, used_level):
-    fig, ax = plt.subplots(figsize=(7, 3.2))
-    im = ax.imshow(dwt_mat, aspect="auto", cmap="viridis", origin="upper")
-    labels = [f"cA{used_level}"] + [f"cD{i}" for i in range(used_level, 0, -1)]
-    ax.set_yticks(range(len(labels)))
-    ax.set_yticklabels(labels)
-    ax.set_xlabel("Posisi waktu (dinormalisasi)")
-    ax.set_title(f"Koefisien DWT ({WAVELET}, level {used_level})")
-    fig.colorbar(im, ax=ax, label="|koefisien|")
+    dur = cfg["seg_len"] / cfg["sr"] * 1000
+    im = ax.imshow(mat, aspect="auto", origin="lower", cmap="magma",
+                   extent=[0, dur, 0, cfg["sr"] / 2 / 1000])
+    ax.set_xlabel("Waktu (ms)")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    fig.colorbar(im, ax=ax, label="dB")
     fig.tight_layout()
     return fig
 
@@ -222,6 +220,10 @@ def plot_proba(classes, proba):
         ax.text(min(v + 1, 88), i, f"{v:.1f}%", va="center", fontsize=9)
     fig.tight_layout()
     return fig
+
+
+def _minmax(a):
+    return (a - a.min()) / (a.max() - a.min() + 1e-9)
 
 
 # ----------------------------------------------------------------------------
@@ -262,7 +264,6 @@ def main():
         unsafe_allow_html=True,
     )
 
-    # ---- Langkah 1: pilih tanaman ----
     st.markdown('<div class="step">Langkah 1</div>', unsafe_allow_html=True)
     tanaman = st.radio(
         "Pilih jenis tanaman",
@@ -271,43 +272,45 @@ def main():
         horizontal=True,
     )
 
-    # ---- Langkah 2: unggah berkas ----
-    st.markdown('<div class="step" style="margin-top:18px">Langkah 2</div>', unsafe_allow_html=True)
-    uploaded = st.file_uploader("Unggah berkas suara (.wav)", type=["wav"], key="wav")
-    if uploaded is None:
-        st.info("Unggah berkas WAV untuk memulai klasifikasi.")
-        return
-
-    ok, msg, data = validate_wav(uploaded)
-    if not ok:
-        st.error(f"Berkas tidak valid: {msg}")
-        return
-    st.audio(data, format="audio/wav")
-    st.caption(f"✅ {uploaded.name} · {msg}")
-
-    # ---- Muat model & proses otomatis ----
     path = MODEL_PATHS[tanaman]
     if not os.path.exists(path):
         st.error(f"Model {tanaman} tidak ditemukan di `{path}`.")
         return
     try:
-        model = load_model(path)
+        model, meta = load_model(path)
+        cfg = get_cfg(meta)
     except Exception as e:
         st.error(f"Gagal memuat model: {e}")
         return
 
+    st.markdown('<div class="step" style="margin-top:18px">Langkah 2</div>', unsafe_allow_html=True)
+    uploaded = st.file_uploader("Unggah berkas suara (.wav)", type=["wav"], key="wav")
+    if uploaded is None:
+        st.info(f"Unggah berkas WAV (sampling rate {cfg['sr'] / 1000:g} kHz) untuk memulai klasifikasi.")
+        return
+
+    ok, msg, data, info = validate_wav(uploaded)
+    if not ok:
+        st.error(f"Berkas tidak valid: {msg}")
+        return
+    if info.samplerate != cfg["sr"]:
+        st.error(f"Sampling rate berkas {info.samplerate} Hz, sedangkan model dilatih pada "
+                 f"{cfg['sr']} Hz. Gunakan rekaman dengan sampling rate yang sama.")
+        return
+
+    dur_ms = info.frames / info.samplerate * 1000
+    st.audio(data, format="audio/wav")
+    st.caption(f"✅ {uploaded.name} · {info.frames} sampel · {dur_ms:.2f} ms")
+
     try:
         with st.spinner("Memproses sinyal dan melakukan klasifikasi ..."):
-            y, sr = preprocess_signal(data)
-            S_db = compute_stft(y)
-            dwt_mat, used_level = compute_dwt(y)
-            x, ch_stft, ch_dwt = build_input_tensor(S_db, dwt_mat)
-            classes, proba = predict(model, x, CLASS_NAMES.get(tanaman, []))
+            seg, n_total = load_segment(data, cfg)
+            seq, S_db, D_db = segment_to_sequence(seg, cfg)
+            classes, proba = predict(model, seq, cfg["class_names"])
     except Exception as e:
         st.error(f"Terjadi kesalahan saat pemrosesan: {e}")
         return
 
-    # ---- Langkah 3: hasil ----
     idx = int(np.argmax(proba))
     st.markdown('<div class="step" style="margin-top:18px">Hasil</div>', unsafe_allow_html=True)
     st.markdown(
@@ -316,21 +319,28 @@ def main():
         f'<div class="conf">Keyakinan {proba[idx] * 100:.2f}%</div></div>',
         unsafe_allow_html=True,
     )
+    if n_total > cfg["seg_len"]:
+        st.caption(f"Berkas lebih panjang dari {cfg['seg_len']} sampel; sesuai training, "
+                   f"hanya {cfg['seg_len']} sampel pertama yang dianalisis.")
 
-    tab1, tab2 = st.tabs(["📊 Probabilitas", "🔬 Visualisasi sinyal"])
+    tab1, tab2, tab3 = st.tabs(["📊 Probabilitas", "🔬 Visualisasi sinyal", "ℹ️ Info model"])
     with tab1:
         st.pyplot(plot_proba(classes, proba))
     with tab2:
         a, b = st.columns(2)
-        a.pyplot(plot_waveform(y, sr))
-        b.pyplot(plot_spectrogram(S_db, sr))
+        a.pyplot(plot_waveform(seg, cfg))
+        b.pyplot(_plot_map(S_db, cfg, "Spektrogram STFT", "Frekuensi (kHz)"))
         c, d = st.columns(2)
-        c.pyplot(plot_dwt(dwt_mat, used_level))
-        d.image([_minmax(ch_stft), _minmax(ch_dwt)],
-                caption=["Masukan channel 1 (STFT)", "Masukan channel 2 (DWT)"],
+        c.pyplot(_plot_map(D_db, cfg, f"Koefisien DWT ({cfg['wavelet']}, level {cfg['level']})",
+                           "Frekuensi (kHz, per pita DWT)"))
+        in_stft = _minmax(seq[0].T.numpy())
+        in_dwt = _minmax(seq[1].T.numpy())
+        d.image([np.flipud(in_stft), np.flipud(in_dwt)],
+                caption=["Masukan model: kanal STFT", "Masukan model: kanal DWT"],
                 use_container_width=True, clamp=True)
+    with tab3:
+        st.json({k: v for k, v in meta.items()})
 
-    # ---- Unduh CSV (opsional) ----
     out = pd.DataFrame([{
         "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "berkas": uploaded.name,
@@ -338,8 +348,9 @@ def main():
         "kelas_prediksi": classes[idx],
         "probabilitas": round(float(proba[idx]), 6),
         **{f"prob_{c}": round(float(p), 6) for c, p in zip(classes, proba)},
-        "sampling_rate": sr,
-        "durasi_s": round(float(len(y) / sr), 4),
+        "sampling_rate": cfg["sr"],
+        "sampel_dianalisis": cfg["seg_len"],
+        "durasi_ms": round(cfg["seg_len"] / cfg["sr"] * 1000, 4),
     }])
     st.download_button(
         "⬇️ Unduh hasil (CSV)",
