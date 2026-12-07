@@ -35,6 +35,7 @@ MAX_SIZE_MB = 200
 DB_RANGE = 80.0          # sama dengan training (tidak disimpan di checkpoint)
 ACCENT = "#2e7d32"
 EPS_LEVEL = 1e-12        # penghindar log(0) untuk perhitungan level dBFS
+SNR_OPTIONS = [20, 15, 10, 5, 0, -5]   # pilihan level SNR (dB) untuk uji noise
 
 
 # ----------------------------------------------------------------------------
@@ -105,8 +106,20 @@ def signal_levels(sig):
     return {"peak_db": peak_db, "rms_db": rms_db, "crest_db": peak_db - rms_db}
 
 
-def load_segment(data, cfg):
-    """Baca WAV -> mono -> hilangkan DC -> pad/potong ke seg_len (tanpa resampling)."""
+def add_noise_snr(sig, snr_db, seed=0):
+    """Tambahkan white Gaussian noise sehingga SNR sinyal:noise = snr_db (dB).
+    Seed tetap agar hasil konsisten untuk berkas dan SNR yang sama."""
+    p_sig = float(np.mean(np.square(sig, dtype=np.float64)))
+    if len(sig) == 0 or p_sig <= 0:
+        return sig
+    p_noise = p_sig / (10 ** (snr_db / 10))
+    noise = np.random.default_rng(seed).normal(0.0, math.sqrt(p_noise), size=sig.shape)
+    return (sig + noise).astype(np.float32)
+
+
+def load_segment(data, cfg, snr_db=None):
+    """Baca WAV -> mono -> hilangkan DC -> (opsional) tambah noise pada SNR terpilih
+    -> pad/potong ke seg_len (tanpa resampling)."""
     audio, _ = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
     n_channels = 1 if audio.ndim == 1 else audio.shape[1]
     if audio.ndim > 1:
@@ -116,8 +129,17 @@ def load_segment(data, cfg):
     seg = np.zeros(cfg["seg_len"], dtype=np.float32)
     n = min(len(audio), cfg["seg_len"])
     seg[:n] = audio[:n]
+    dc_after = float(seg[:n].mean()) if n else 0.0
+    snr_measured = None
+    if snr_db is not None and n:
+        clean = seg[:n].copy()
+        seg[:n] = add_noise_snr(clean, snr_db)      # noise hanya pada bagian sinyal asli
+        noise = seg[:n].astype(np.float64) - clean
+        p_c = float(np.mean(clean.astype(np.float64) ** 2))
+        p_n = float(np.mean(noise ** 2))
+        snr_measured = 10 * math.log10((p_c + EPS_LEVEL) / (p_n + EPS_LEVEL))
     stats = {"channels": n_channels, "dc": dc, "n_total": len(audio),
-             "dc_after": float(seg[:n].mean()) if n else 0.0}
+             "dc_after": dc_after, "snr_db": snr_db, "snr_measured": snr_measured}
     stats.update(signal_levels(seg[:n]))   # level dBFS hanya dari bagian sinyal asli (tanpa padding nol)
     return seg, len(audio), stats
 
@@ -330,6 +352,17 @@ def main():
         return
 
     st.markdown('<div class="step" style="margin-top:18px">Langkah 2</div>', unsafe_allow_html=True)
+    snr_choice = st.radio(
+        "Pilih level noise (SNR, dB)",
+        ["Asli"] + SNR_OPTIONS,
+        format_func=lambda v: "Asli (tanpa noise)" if v == "Asli" else f"{v} dB",
+        horizontal=True,
+        help="Noise putih ditambahkan ke sinyal pada SNR yang dipilih. "
+             "Semakin kecil nilainya, semakin besar noise.",
+    )
+    snr_db = None if snr_choice == "Asli" else snr_choice
+
+    st.markdown('<div class="step" style="margin-top:18px">Langkah 3</div>', unsafe_allow_html=True)
     uploaded = st.file_uploader("Unggah berkas suara (.wav)", type=None, key="wav")
     if uploaded is None:
         st.info(f"Unggah berkas WAV (sampling rate {cfg['sr'] / 1000:g} kHz) untuk memulai klasifikasi.")
@@ -355,7 +388,7 @@ def main():
     try:
         t0 = time.perf_counter()
         with st.spinner("Memproses sinyal dan melakukan klasifikasi ..."):
-            seg, n_total, pre = load_segment(data, cfg)
+            seg, n_total, pre = load_segment(data, cfg, snr_db)
             seq, S_db, D_db = segment_to_sequence(seg, cfg)
             classes, proba = predict(model, seq, cfg["class_names"])
         elapsed = time.perf_counter() - t0
@@ -381,6 +414,9 @@ def main():
     m3.metric("Crest factor", f"{pre['crest_db']:.2f} dB")
     if pre["peak_db"] >= -0.1:
         st.warning("⚠️ Peak mendekati 0 dBFS, sinyal kemungkinan clipping.")
+    if snr_db is not None:
+        st.info(f"🔊 Noise ditambahkan: SNR target {snr_db} dB "
+                f"(terukur {pre['snr_measured']:.2f} dB). Level di atas dihitung setelah noise ditambahkan.")
 
     tab1, tab2, tab3 = st.tabs(["📊 Probabilitas", "🔬 Visualisasi sinyal", "ℹ️ Info model"])
     with tab1:
@@ -437,6 +473,8 @@ def main():
         "sampel_asli": n_total,
         "sampel_dianalisis": cfg["seg_len"],
         "durasi_ms": round(cfg["seg_len"] / cfg["sr"] * 1000, 4),
+        "snr_target_db": snr_db if snr_db is not None else "asli",
+        "snr_terukur_db": round(pre["snr_measured"], 2) if pre["snr_measured"] is not None else "",
         "peak_dbfs": round(pre["peak_db"], 2),
         "rms_dbfs": round(pre["rms_db"], 2),
         "crest_factor_db": round(pre["crest_db"], 2),
@@ -457,4 +495,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
