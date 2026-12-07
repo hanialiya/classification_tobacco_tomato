@@ -6,3 +6,4 @@ PyWavelets
 SoundFile
 torch
 torchvision
+librosa
