@@ -19,6 +19,8 @@ from pathlib import Path
 # ----------------------------------------------------------------------------
 # KONFIGURASI
 # ----------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+
 MODEL_PATHS = {
     "Tomat": BASE_DIR / "resnet50_plant_model2.pth",
     "Tembakau": BASE_DIR / "resnet50_plant_model_tobacco.pth"
