@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from torchvision.models import resnet50
 from PIL import Image
 from pathlib import Path
+import math
 
 # ----------------------------------------------------------------------------
 # KONFIGURASI
