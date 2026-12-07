@@ -13,6 +13,9 @@ import pywt
 import soundfile as sf
 import streamlit as st
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models import resnet50
 from PIL import Image
 from pathlib import Path
 
