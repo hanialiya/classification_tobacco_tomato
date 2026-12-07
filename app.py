@@ -19,8 +19,8 @@ from PIL import Image
 # KONFIGURASI
 # ----------------------------------------------------------------------------
 MODEL_PATHS = {
-    "Tomat": "/content/drive/MyDrive/skripsi/(b)tomato/resnet50_plant_model2.pth",
-    "Tembakau": "/content/drive/MyDrive/skripsi/(b)tobacco/resnet50_plant_model_tobacco.pth",
+    "Tomat": BASE_DIR / "resnet50_plant_model2.pth",
+    "Tembakau": BASE_DIR / "resnet50_plant_model_tobacco.pth"
 }
 MAX_SIZE_MB = 200      # batas ukuran berkas
 IMG_SIZE = 224         # ukuran tiap channel masukan ResNet-50
