@@ -243,8 +243,11 @@ def main():
         else:
             snr_db = float(snr_choice)
 
-        up_model = st.file_uploader(f"Model {tanaman} (.pth) - opsional", type=["pth", "pt"],
-                                    help="Jika kosong, dipakai: " + MODEL_PATHS[tanaman])
+        up_model = st.file_uploader(
+            f"Model {tanaman} (.pth) - opsional",
+            type=["pth", "pt"],
+            help="Jika kosong, dipakai: " + str(MODEL_PATHS[tanaman])
+        )
         class_txt = st.text_input("Nama kelas (pisahkan koma, sesuai urutan training)", "",
                                   help="Contoh: Kering,Normal,Terpotong")
         class_names = [c.strip() for c in class_txt.split(",") if c.strip()]
